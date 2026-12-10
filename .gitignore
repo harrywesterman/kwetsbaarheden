@@ -1,0 +1,10 @@
+dist/
+.DS_Store
+/server/target/
+/*-data/
+kwetsbaarheden.app
+kwetsbaarheden.pkg
+kwetsbaarhedenbeheer.app
+kwetsbaarhedenbeheer.pkg
+kwetsbaarhedenserver
+kwetsbaarhedenserver.exe

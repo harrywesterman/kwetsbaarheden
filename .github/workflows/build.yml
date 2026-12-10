@@ -1,0 +1,133 @@
+name: Bouw Kwetsbaarheden
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_VERSION: ${{ format('0.2.{0}', github.run_number) }}
+
+jobs:
+  macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Test de server en clientcode
+        run: cargo +stable test --locked --features desktop --manifest-path server/Cargo.toml
+
+      - name: Bouw de apps, pakketten en server
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          KWETSBAARHEDEN_VERSION: ${{ env.RELEASE_VERSION }}
+        run: |
+          export KWETSBAARHEDEN_BUILD_NUMBER="$((100 + GITHUB_RUN_NUMBER))"
+          ./build-kwetsbaarheden.sh
+
+      - name: Verzamel macOS-downloads
+        shell: bash
+        run: |
+          mkdir -p downloads
+          for app in kwetsbaarheden kwetsbaarhedenbeheer; do
+            ditto -c -k --keepParent "dist/$app.app" "downloads/$app-macos-arm64.zip"
+            cp "dist/$app.pkg" "downloads/$app-macos-arm64.pkg"
+          done
+          tar -czf downloads/kwetsbaarhedenserver-macos-arm64.tar.gz -C dist kwetsbaarhedenserver
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64
+          path: downloads/
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Test de server
+        run: cargo +stable test --locked --manifest-path server/Cargo.toml
+
+      - name: Bouw de Windows-server
+        env:
+          KWETSBAARHEDEN_VERSION: ${{ env.RELEASE_VERSION }}
+        run: cargo +stable build --locked --release --manifest-path server/Cargo.toml --bin kwetsbaarhedenserver
+
+      - name: Bouw de Windows-apps
+        shell: bash
+        env:
+          KWETSBAARHEDEN_VERSION: ${{ env.RELEASE_VERSION }}
+        run: ./build-kwetsbaarheden-windows.sh
+
+      - name: Controleer de executables
+        shell: pwsh
+        run: |
+          $version = & ./server/target/release/kwetsbaarhedenserver.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($version -ne "kwetsbaarhedenserver $env:RELEASE_VERSION") {
+            throw "Onverwachte serverversie: $version"
+          }
+          New-Item -ItemType Directory -Path downloads | Out-Null
+          Copy-Item ./server/target/release/kwetsbaarhedenserver.exe ./downloads/kwetsbaarhedenserver-windows-x86_64.exe
+          Copy-Item ./dist/windows/kwetsbaarheden.exe ./downloads/kwetsbaarheden-windows-x86_64.exe
+          Copy-Item ./dist/windows/kwetsbaarhedenbeheer.exe ./downloads/kwetsbaarhedenbeheer-windows-x86_64.exe
+          Get-ChildItem ./dist/windows | ForEach-Object {
+            if ($_.Length -le 0) { throw "Lege .exe: $($_.Name)" }
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x86_64
+          path: downloads/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publiceer release
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: [macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          path: downloads
+          merge-multiple: true
+
+      - name: Publiceer installatiebestanden
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          release_tag="v$RELEASE_VERSION"
+          draft=$(gh release view "$release_tag" --json isDraft --jq .isDraft || true)
+          case "$draft" in
+            false) echo "Release $release_tag is al gepubliceerd." ;;
+            true)
+              gh release upload "$release_tag" downloads/* --clobber
+              gh release edit "$release_tag" --draft=false
+              ;;
+            *)
+              gh release create "$release_tag" downloads/* --target "$GITHUB_SHA" --generate-notes \
+                --notes "De Mac-apps zijn ad hoc ondertekend. De installatiepakketten zijn ongetekend en bedoeld voor de pilot. De Windows-apps en -server zijn niet ondertekend. Volg de installatiehandleiding voor ondertekening en notarisation vóór uitrol."
+              ;;
+          esac
